@@ -380,11 +380,17 @@ const TopStar = ({ state }: { state: 'CHAOS' | 'FORMED' }) => {
 };
 
 // --- Main Scene Experience ---
-const Experience = ({ sceneState, rotationSpeed }: { sceneState: 'CHAOS' | 'FORMED', rotationSpeed: number }) => {
+const Experience = ({ sceneState, rotationSpeed, pitchSpeed }: { sceneState: 'CHAOS' | 'FORMED', rotationSpeed: number, pitchSpeed: number }) => {
   const controlsRef = useRef<any>(null);
   useFrame(() => {
     if (controlsRef.current) {
       controlsRef.current.setAzimuthalAngle(controlsRef.current.getAzimuthalAngle() + rotationSpeed);
+      const nextPolar = THREE.MathUtils.clamp(
+        controlsRef.current.getPolarAngle() + pitchSpeed,
+        0.9,
+        Math.PI / 1.7
+      );
+      controlsRef.current.setPolarAngle(nextPolar);
       controlsRef.current.update();
     }
   });
@@ -424,13 +430,18 @@ const Experience = ({ sceneState, rotationSpeed }: { sceneState: 'CHAOS' | 'FORM
 
 // --- Gesture Controller ---
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-const GestureController = ({ onGesture, onMove, onStatus, debugMode }: any) => {
+const GestureController = ({ onGesture, onMove, onPitch, onStatus, onGestureLabel, debugMode }: any) => {
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  // Smoothing / debounce state (refs so the rAF loop never re-creates them)
+  const smoothRef = useRef({ x: 0.5, y: 0.5, rot: 0, pitch: 0 });
+  const gestureRef = useRef({ name: '', frames: 0, lastSwitch: 0 });
+  const lastRunRef = useRef(0);
 
   useEffect(() => {
     let gestureRecognizer: GestureRecognizer;
     let requestRef: number;
+    let stream: MediaStream | null = null;
 
     const setup = async () => {
       onStatus("DOWNLOADING AI...");
@@ -446,7 +457,9 @@ const GestureController = ({ onGesture, onMove, onStatus, debugMode }: any) => {
         });
         onStatus("REQUESTING CAMERA...");
         if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
-          const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } }
+          });
           if (videoRef.current) {
             videoRef.current.srcObject = stream;
             videoRef.current.play();
@@ -462,6 +475,11 @@ const GestureController = ({ onGesture, onMove, onStatus, debugMode }: any) => {
     };
 
     const predictWebcam = () => {
+      requestRef = requestAnimationFrame(predictWebcam);
+      // Throttle inference to ~15 fps so it stops starving the WebGL render loop
+      const now = performance.now();
+      if (now - lastRunRef.current < 66) return;
+      lastRunRef.current = now;
       if (gestureRecognizer && videoRef.current && canvasRef.current) {
         if (videoRef.current.videoWidth > 0) {
             const results = gestureRecognizer.recognizeForVideo(videoRef.current, Date.now());
@@ -478,22 +496,49 @@ const GestureController = ({ onGesture, onMove, onStatus, debugMode }: any) => {
 
             if (results.gestures.length > 0) {
               const name = results.gestures[0][0].categoryName; const score = results.gestures[0][0].score;
-              if (score > 0.4) {
-                 if (name === "Open_Palm") onGesture("CHAOS"); if (name === "Closed_Fist") onGesture("FORMED");
-                 if (debugMode) onStatus(`DETECTED: ${name}`);
+              // Debounce: same gesture, 3 consecutive confident reads (~200 ms), then 1.5 s cooldown
+              if (score > 0.6 && (name === "Open_Palm" || name === "Closed_Fist")) {
+                const g = gestureRef.current;
+                if (g.name === name) g.frames += 1; else { g.name = name; g.frames = 1; }
+                if (g.frames >= 3 && now - g.lastSwitch > 1500) {
+                  g.lastSwitch = now; g.frames = 0;
+                  onGesture(name === "Open_Palm" ? "CHAOS" : "FORMED");
+                  onGestureLabel(name === "Open_Palm" ? "✋ 张开手掌 · 散开" : "✊ 握紧拳头 · 聚合");
+                }
+              } else {
+                gestureRef.current.frames = 0;
               }
+              if (debugMode) onStatus(`DETECTED: ${name}`);
               if (results.landmarks.length > 0) {
-                const speed = (0.5 - results.landmarks[0][0].x) * 0.15;
-                onMove(Math.abs(speed) > 0.01 ? speed : 0);
+                // Smooth the wrist position (EMA) so hand tremor doesn't shake the camera
+                const s = smoothRef.current;
+                s.x += (results.landmarks[0][0].x - s.x) * 0.35;
+                s.y += (results.landmarks[0][0].y - s.y) * 0.35;
+                // Horizontal rotation: wider dead zone (±0.08), smoothed speed
+                const rawRot = (0.5 - s.x) * 0.15;
+                const targetRot = Math.abs(rawRot) > 0.012 ? rawRot : 0;
+                s.rot += (targetRot - s.rot) * 0.3;
+                onMove(Math.abs(s.rot) > 0.001 ? s.rot : 0);
+                // Vertical pitch (new — README promised this but the old code never did it)
+                const rawPitch = (s.y - 0.5) * 0.08;
+                const targetPitch = Math.abs(rawPitch) > 0.006 ? rawPitch : 0;
+                s.pitch += (targetPitch - s.pitch) * 0.3;
+                onPitch(Math.abs(s.pitch) > 0.001 ? s.pitch : 0);
               }
-            } else { onMove(0); if (debugMode) onStatus("AI READY: NO HAND"); }
+            } else {
+              onMove(0); onPitch(0);
+              gestureRef.current.name = ''; gestureRef.current.frames = 0;
+              if (debugMode) onStatus("AI READY: NO HAND");
+            }
         }
-        requestRef = requestAnimationFrame(predictWebcam);
       }
     };
     setup();
-    return () => cancelAnimationFrame(requestRef);
-  }, [onGesture, onMove, onStatus, debugMode]);
+    return () => {
+      cancelAnimationFrame(requestRef);
+      if (stream) stream.getTracks().forEach((t) => t.stop());
+    };
+  }, [onGesture, onMove, onPitch, onStatus, onGestureLabel, debugMode]);
 
   return (
     <>
@@ -507,17 +552,26 @@ const GestureController = ({ onGesture, onMove, onStatus, debugMode }: any) => {
 export default function GrandTreeApp() {
   const [sceneState, setSceneState] = useState<'CHAOS' | 'FORMED'>('CHAOS');
   const [rotationSpeed, setRotationSpeed] = useState(0);
+  const [pitchSpeed, setPitchSpeed] = useState(0);
+  const [gestureLabel, setGestureLabel] = useState('');
   const [aiStatus, setAiStatus] = useState("INITIALIZING...");
   const [debugMode, setDebugMode] = useState(false);
+
+  // Auto-clear the gesture feedback label after 2 s
+  useEffect(() => {
+    if (!gestureLabel) return;
+    const t = setTimeout(() => setGestureLabel(''), 2000);
+    return () => clearTimeout(t);
+  }, [gestureLabel]);
 
   return (
     <div style={{ width: '100vw', height: '100vh', backgroundColor: '#000', position: 'relative', overflow: 'hidden' }}>
       <div style={{ width: '100%', height: '100%', position: 'absolute', top: 0, left: 0, zIndex: 1 }}>
         <Canvas dpr={[1, 2]} gl={{ toneMapping: THREE.ReinhardToneMapping }} shadows>
-            <Experience sceneState={sceneState} rotationSpeed={rotationSpeed} />
+            <Experience sceneState={sceneState} rotationSpeed={rotationSpeed} pitchSpeed={pitchSpeed} />
         </Canvas>
       </div>
-      <GestureController onGesture={setSceneState} onMove={setRotationSpeed} onStatus={setAiStatus} debugMode={debugMode} />
+      <GestureController onGesture={setSceneState} onMove={setRotationSpeed} onPitch={setPitchSpeed} onStatus={setAiStatus} onGestureLabel={setGestureLabel} debugMode={debugMode} />
 
       {/* UI - Stats */}
       <div style={{ position: 'absolute', bottom: '30px', left: '40px', color: '#888', zIndex: 10, fontFamily: 'sans-serif', userSelect: 'none' }}>
@@ -549,6 +603,11 @@ export default function GrandTreeApp() {
       <div style={{ position: 'absolute', top: '20px', left: '50%', transform: 'translateX(-50%)', color: aiStatus.includes('ERROR') ? '#FF0000' : 'rgba(255, 215, 0, 0.4)', fontSize: '10px', letterSpacing: '2px', zIndex: 10, background: 'rgba(0,0,0,0.5)', padding: '4px 8px', borderRadius: '4px' }}>
         {aiStatus}
       </div>
+      {gestureLabel && (
+        <div style={{ position: 'absolute', top: '52px', left: '50%', transform: 'translateX(-50%)', color: '#FFD700', fontSize: '14px', letterSpacing: '2px', zIndex: 10, background: 'rgba(0,0,0,0.5)', padding: '6px 12px', borderRadius: '4px' }}>
+          {gestureLabel}
+        </div>
+      )}
     </div>
   );
 }
